@@ -1,0 +1,163 @@
+# semantic/business_glossary.yaml
+#
+# Static semantic layer for the Superstore dataset.
+#
+# This file is the single source of truth for how business language maps
+# onto the `superstore_sales` DuckDB table. The SQL Agent reads this
+# (via ingestion/semantic_layer.py) and injects it into the NL -> SQL
+# prompt so the LLM knows real column names, valid values, and how
+# business terms like "profit margin" translate into SQL — instead of
+# guessing from the question alone.
+#
+# Edit this file by hand as the schema or business vocabulary evolves.
+# No code changes are needed to update definitions.
+
+table:
+  name: superstore_sales
+  description: >
+    One row per order line item from the Sample Superstore dataset.
+    Contains order, customer, product, geography, and financial
+    (sales/profit) details for each item sold.
+
+columns:
+  row_id:
+    type: BIGINT
+    description: Surrogate row identifier. Not business-meaningful; never
+      filter or group by this.
+
+  order_id:
+    type: VARCHAR
+    description: Identifier for the order. A single order can contain
+      multiple line items (rows).
+
+  order_date:
+    type: TIMESTAMP
+    description: Date the order was placed by the customer.
+    synonyms: [order placed date, purchase date]
+
+  ship_date:
+    type: TIMESTAMP
+    description: Date the order was shipped.
+    synonyms: [shipping date, delivery date]
+
+  ship_mode:
+    type: VARCHAR
+    description: Shipping method used for the order.
+    example_values: [Standard Class, Second Class, First Class, Same Day]
+
+  customer_id:
+    type: VARCHAR
+    description: Identifier for the customer who placed the order.
+
+  customer_name:
+    type: VARCHAR
+    description: Full name of the customer.
+
+  segment:
+    type: VARCHAR
+    description: Customer segment / market category.
+    example_values: [Consumer, Corporate, Home Office]
+
+  country:
+    type: VARCHAR
+    description: Country of the shipping address. Dataset is US-only.
+
+  city:
+    type: VARCHAR
+    description: City of the shipping address.
+
+  state:
+    type: VARCHAR
+    description: US state of the shipping address.
+
+  postal_code:
+    type: BIGINT
+    description: Postal (ZIP) code of the shipping address. Treat as an
+      identifier, not a numeric quantity — never sum or average this.
+
+  region:
+    type: VARCHAR
+    description: Sales region.
+    example_values: [West, East, Central, South]
+
+  product_id:
+    type: VARCHAR
+    description: Identifier for the product sold.
+
+  category:
+    type: VARCHAR
+    description: Top-level product category.
+    example_values: [Furniture, Office Supplies, Technology]
+
+  sub_category:
+    type: VARCHAR
+    description: Second-level product category, nested under `category`.
+    example_values: [Chairs, Tables, Phones, Binders, Storage]
+
+  product_name:
+    type: VARCHAR
+    description: Full product name.
+
+  sales:
+    type: DOUBLE
+    description: Revenue for this line item, in US dollars, before
+      profit/cost is considered. This is "revenue", not "profit".
+    synonyms: [revenue, order value]
+
+  quantity:
+    type: BIGINT
+    description: Number of units sold in this line item.
+    synonyms: [units sold, qty]
+
+  discount:
+    type: DOUBLE
+    description: Discount applied to this line item, as a fraction
+      (e.g. 0.2 = 20% off), not a dollar amount.
+
+  profit:
+    type: DOUBLE
+    description: Profit for this line item, in US dollars. Can be
+      negative (a loss-making sale).
+    synonyms: [earnings, margin dollars]
+
+# ---------------------------------------------------------------------------
+# Business metrics: named calculations the SQL Agent should recognize and
+# translate consistently, rather than re-deriving ad hoc SQL each time.
+# ---------------------------------------------------------------------------
+metrics:
+  total_sales:
+    description: Sum of revenue across matching rows.
+    sql_expression: SUM(sales)
+
+  total_profit:
+    description: Sum of profit across matching rows.
+    sql_expression: SUM(profit)
+
+  profit_margin:
+    description: Profit as a percentage of sales for matching rows.
+    sql_expression: SUM(profit) / NULLIF(SUM(sales), 0)
+
+  average_discount:
+    description: Average discount fraction applied across matching rows.
+    sql_expression: AVG(discount)
+
+  order_count:
+    description: Number of distinct orders (not line items).
+    sql_expression: COUNT(DISTINCT order_id)
+
+  units_sold:
+    description: Total number of units sold across matching rows.
+    sql_expression: SUM(quantity)
+
+# ---------------------------------------------------------------------------
+# Business terminology: maps how people phrase things in questions to the
+# underlying column/concept, for terms that are not 1:1 with a column name.
+# ---------------------------------------------------------------------------
+business_terms:
+  revenue: sales
+  earnings: profit
+  loss making orders: "profit < 0"
+  best seller: "highest units_sold"
+  top customer: "highest total_sales grouped by customer_name"
+  region: region
+  product line: category
