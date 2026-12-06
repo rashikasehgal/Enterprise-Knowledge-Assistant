@@ -26,7 +26,7 @@ import faiss
 import numpy as np
 
 from config import VECTOR_STORE_DIR
-from ingestion.chunking import DocumentChunk
+from ingestion.chunking import DocumentChunk, fiscal_year_from_filename
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -53,6 +53,13 @@ class SearchResult:
         end_page: Last page number covered by the chunk's section.
         score: Cosine similarity score (inner product on normalized
             vectors), higher is more similar. Range is roughly [-1, 1].
+            Results produced by the hybrid retriever set this to the
+            dense cosine of the chunk (0.0 if it was only found by BM25).
+        fiscal_year: Fiscal year of the source report.
+        bm25_score: BM25 keyword score (hybrid retrieval only).
+        rrf_score: Reciprocal Rank Fusion score (hybrid retrieval only).
+        rerank_score: Cross-encoder relevance probability in [0, 1]
+            (hybrid retrieval with reranking only).
     """
 
     chunk_id: str
@@ -62,6 +69,10 @@ class SearchResult:
     start_page: int
     end_page: int
     score: float
+    fiscal_year: int | None = None
+    bm25_score: float | None = None
+    rrf_score: float | None = None
+    rerank_score: float | None = None
 
 
 class FAISSVectorStore:
@@ -226,19 +237,47 @@ class FAISSVectorStore:
         for score, idx in zip(scores[0], indices[0]):
             if idx == -1:
                 continue  # FAISS pads with -1 when fewer than top_k matches exist
-            meta = self._metadata[idx]
-            results.append(
-                SearchResult(
-                    chunk_id=meta["chunk_id"],
-                    text=meta["text"],
-                    section_title=meta["section_title"],
-                    source_document=meta["source_document"],
-                    start_page=meta["start_page"],
-                    end_page=meta["end_page"],
-                    score=float(score),
-                )
-            )
+            results.append(self.result_for(int(idx), float(score)))
         return results
+
+    def result_for(self, position: int, score: float = 0.0) -> SearchResult:
+        """Hydrate the chunk at FAISS row `position` into a SearchResult."""
+        meta = self._metadata[position]
+        return SearchResult(
+            chunk_id=meta["chunk_id"],
+            text=meta["text"],
+            section_title=meta["section_title"],
+            source_document=meta["source_document"],
+            start_page=meta["start_page"],
+            end_page=meta["end_page"],
+            score=score,
+            fiscal_year=meta.get("fiscal_year") or fiscal_year_from_filename(meta["source_document"]),
+        )
+
+    def metadata(self) -> list[dict[str, Any]]:
+        """Chunk metadata in FAISS row order (read-only use, e.g. building a BM25 index)."""
+        return self._metadata
+
+    def dense_scores(self, query_embedding: np.ndarray) -> np.ndarray:
+        """Cosine similarity of the query to EVERY indexed chunk, in row order.
+
+        The corpus is small (hundreds of chunks), so exhaustive scoring is
+        cheap and lets callers filter (e.g. by fiscal year) before ranking.
+        """
+        if self._index is None:
+            raise VectorStoreError("No index available — call build_index() or load() first.")
+        query = np.ascontiguousarray(query_embedding.astype(np.float32)).reshape(1, -1)
+        scores, indices = self._index.search(query, self._index.ntotal)
+        ordered = np.zeros(self._index.ntotal, dtype=np.float32)
+        ordered[indices[0]] = scores[0]
+        return ordered
+
+    def document_chunk_counts(self) -> dict[str, int]:
+        """Number of indexed chunks per source document (empty if nothing loaded)."""
+        counts: dict[str, int] = {}
+        for meta in self._metadata:
+            counts[meta["source_document"]] = counts.get(meta["source_document"], 0) + 1
+        return dict(sorted(counts.items()))
 
     def __len__(self) -> int:
         """Number of vectors currently in the index (0 if none built/loaded)."""
@@ -248,7 +287,13 @@ class FAISSVectorStore:
 if __name__ == "__main__":
     # Manual smoke test using dummy chunks/vectors (no real embeddings needed) —
     # verifies build -> save -> load -> search round-trips correctly.
+    # Writes to a throwaway temp directory so it can never overwrite the
+    # real index in data/vector_store/.
+    import tempfile
+
     from ingestion.chunking import DocumentChunk
+
+    _tmp_dir = Path(tempfile.mkdtemp(prefix="eka_vector_store_smoke_"))
 
     dummy_chunks = [
         DocumentChunk(
@@ -266,7 +311,11 @@ if __name__ == "__main__":
     dummy_vectors = rng.normal(size=(4, 768)).astype(np.float32)
     dummy_vectors /= np.linalg.norm(dummy_vectors, axis=1, keepdims=True)  # simulate L2 norm
 
-    store = FAISSVectorStore(dimension=768)
+    store = FAISSVectorStore(
+        dimension=768,
+        index_path=_tmp_dir / _DEFAULT_INDEX_FILENAME,
+        metadata_path=_tmp_dir / _DEFAULT_METADATA_FILENAME,
+    )
     store.build_index(dummy_chunks, dummy_vectors)
     store.save()
 
@@ -276,6 +325,6 @@ if __name__ == "__main__":
     query_vec = dummy_vectors[0]  # search using the first chunk's own vector
     hits = reloaded.search(query_vec, top_k=3)
 
-    print(f"Index size: {len(reloaded)}")
+    print(f"Index size: {len(reloaded)} (temp files in {_tmp_dir})")
     for hit in hits:
         print(f"  {hit.chunk_id} | score={hit.score:.4f} | section={hit.section_title}")

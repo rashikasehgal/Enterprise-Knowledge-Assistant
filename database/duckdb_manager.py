@@ -42,16 +42,26 @@ class DuckDBManager:
           and, later, the SQL Agent.
     """
 
-    def __init__(self, db_path: Path | str = DUCKDB_PATH) -> None:
+    def __init__(self, db_path: Path | str = DUCKDB_PATH, read_only: bool = False) -> None:
         """
         Args:
             db_path: Path to the DuckDB database file. Defaults to the
                 path configured in `config.py`.
+            read_only: Open the database file in read-only mode. Used for
+                query-time access (SQL Agent, CLI, Streamlit): the database
+                itself then refuses any write, which is a stronger guard
+                than the statement-prefix check alone, and several
+                processes (e.g. CLI + Streamlit) can read the file at the
+                same time. Ingestion uses the default read-write mode.
         """
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.read_only = read_only
+        if not read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._connection: duckdb.DuckDBPyConnection | None = None
-        logger.info("DuckDBManager initialized with db_path=%s", self.db_path)
+        logger.info(
+            "DuckDBManager initialized with db_path=%s (read_only=%s)", self.db_path, read_only
+        )
 
     # ------------------------------------------------------------------
     # Connection lifecycle
@@ -60,7 +70,15 @@ class DuckDBManager:
     def connection(self) -> duckdb.DuckDBPyConnection:
         """Lazily open (or return the existing) DuckDB connection."""
         if self._connection is None:
-            self._connection = duckdb.connect(database=str(self.db_path))
+            try:
+                self._connection = duckdb.connect(
+                    database=str(self.db_path), read_only=self.read_only
+                )
+            except duckdb.Error as exc:
+                raise DuckDBQueryError(
+                    f"Could not open DuckDB database at {self.db_path}: {exc}. "
+                    "Has `python -m ingestion.ingest_sql` been run?"
+                ) from exc
             logger.info("Opened DuckDB connection at %s", self.db_path)
         return self._connection
 
@@ -143,7 +161,11 @@ class DuckDBManager:
         """
         self._validate_read_only(sql)
         try:
-            result = self.connection.execute(sql).fetchdf()
+            # A cursor is a lightweight duplicate connection; using one per
+            # query makes concurrent queries from different threads (e.g.
+            # several Streamlit sessions) safe on a shared manager.
+            with self.connection.cursor() as cursor:
+                result = cursor.execute(sql).fetchdf()
             logger.info(
                 "Executed query successfully (%d rows returned): %s",
                 len(result),

@@ -58,7 +58,8 @@ class EmbeddingModel:
 
             self._model = SentenceTransformer(model_name)
             self.model_name = model_name
-            self.embedding_dim = self._model.get_sentence_embedding_dimension()
+            get_dim = getattr(self._model, "get_embedding_dimension", None) or self._model.get_sentence_embedding_dimension
+            self.embedding_dim = get_dim()
             logger.info(
                 "Loaded embedding model '%s' (dim=%d)", model_name, self.embedding_dim
             )

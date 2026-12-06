@@ -21,12 +21,19 @@ for the current scale of three annual report PDFs.
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
-from config import DOCUMENTS_DIR
+from config import DOCUMENTS_DIR, PROJECT_ROOT
 from database.vector_store import FAISSVectorStore, VectorStoreError
-from ingestion.chunking import DocumentChunk, chunk_document
+from ingestion.chunking import (
+    DocumentChunk,
+    chunk_document,
+    chunk_document_legacy,
+    contextual_text,
+)
 from ingestion.embeddings import EmbeddingError, EmbeddingModel
 from utils.logger import get_logger
 from utils.parser import PDFParsingError, parse_pdf
@@ -75,7 +82,10 @@ def _discover_pdfs(documents_dir: Path) -> list[Path]:
     return pdf_paths
 
 
-def _parse_and_chunk_all(pdf_paths: list[Path]) -> tuple[list[DocumentChunk], list[str]]:
+def _parse_and_chunk_all(
+    pdf_paths: list[Path],
+    chunker: Callable[..., list[DocumentChunk]] = chunk_document,
+) -> tuple[list[DocumentChunk], list[str]]:
     """Parse and chunk every PDF, skipping (and logging) any that fail to parse.
 
     A single malformed PDF should not abort ingestion of the other two —
@@ -101,7 +111,7 @@ def _parse_and_chunk_all(pdf_paths: list[Path]) -> tuple[list[DocumentChunk], li
             skipped.append(pdf_path.name)
             continue
 
-        chunks = chunk_document(parsed)
+        chunks = chunker(parsed)
         logger.info("Chunked %s into %d chunk(s).", pdf_path.name, len(chunks))
         all_chunks.extend(chunks)
 
@@ -112,6 +122,7 @@ def build_vector_store(
     documents_dir: Path | None = None,
     embedding_model: EmbeddingModel | None = None,
     vector_store: FAISSVectorStore | None = None,
+    legacy: bool = False,
 ) -> BuildSummary:
     """Run the full ingestion pipeline and persist a FAISS index.
 
@@ -122,6 +133,9 @@ def build_vector_store(
             Defaults to a real `EmbeddingModel()` instance.
         vector_store: Injected vector store, mainly for testing. Defaults
             to a real `FAISSVectorStore()` instance using config paths.
+        legacy: Rebuild the ORIGINAL index (legacy chunker, raw chunk text
+            embedded without the contextual header). Used only to
+            reproduce the evaluation baseline.
 
     Returns:
         A `BuildSummary` describing what was built.
@@ -131,13 +145,15 @@ def build_vector_store(
             to parse, or if embedding/index-building fails.
     """
     documents_dir = documents_dir or DOCUMENTS_DIR
-    embedding_model = embedding_model or EmbeddingModel()
-    vector_store = vector_store or FAISSVectorStore()
+    embedding_model = embedding_model if embedding_model is not None else EmbeddingModel()
+    vector_store = vector_store if vector_store is not None else FAISSVectorStore()
 
     pdf_paths = _discover_pdfs(documents_dir)
     logger.info("Found %d PDF(s) in %s.", len(pdf_paths), documents_dir)
 
-    chunks, skipped = _parse_and_chunk_all(pdf_paths)
+    chunks, skipped = _parse_and_chunk_all(
+        pdf_paths, chunker=chunk_document_legacy if legacy else chunk_document
+    )
     if not chunks:
         raise VectorStoreBuildError(
             "No chunks were produced — every PDF failed to parse. "
@@ -146,7 +162,16 @@ def build_vector_store(
 
     logger.info("Embedding %d chunk(s) ...", len(chunks))
     try:
-        texts = [chunk.text for chunk in chunks]
+        # Embed each chunk together with a short header (report, fiscal
+        # year, section) — see ingestion.chunking.contextual_text.
+        texts = (
+            [c.text for c in chunks]
+            if legacy
+            else [
+                contextual_text(c.text, c.section_title, c.source_document, c.fiscal_year)
+                for c in chunks
+            ]
+        )
         embeddings = embedding_model.embed_passages(texts)
     except EmbeddingError as exc:
         raise VectorStoreBuildError(f"Failed to embed chunks: {exc}") from exc
@@ -174,9 +199,24 @@ def build_vector_store(
 
 
 if __name__ == "__main__":
-    # Manual smoke test: runs the real pipeline against whatever PDFs
-    # currently exist in data/documents/ (the three MSFT annual reports).
-    result = build_vector_store()
+    # python -m ingestion.build_vector_store            -> data/vector_store/
+    # python -m ingestion.build_vector_store --legacy   -> evaluation/baseline_index/
+    parser = argparse.ArgumentParser(description="(Re)build the FAISS document index.")
+    parser.add_argument(
+        "--legacy",
+        action="store_true",
+        help="Rebuild the original (pre-improvement) index into evaluation/baseline_index/ "
+        "for retrieval evaluation.",
+    )
+    args = parser.parse_args()
+    store = None
+    if args.legacy:
+        baseline_dir = PROJECT_ROOT / "evaluation" / "baseline_index"
+        store = FAISSVectorStore(
+            index_path=baseline_dir / "faiss_index.bin",
+            metadata_path=baseline_dir / "chunk_metadata.json",
+        )
+    result = build_vector_store(vector_store=store, legacy=args.legacy)
 
     print(f"Documents processed: {result.num_documents}")
     print(f"Chunks indexed:      {result.num_chunks}")

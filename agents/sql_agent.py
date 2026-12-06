@@ -19,7 +19,7 @@ import pandas as pd
 
 from database.duckdb_manager import DuckDBManager, DuckDBQueryError
 from ingestion.semantic_layer import SemanticLayer, load_semantic_layer
-from llm.llm import LLMClient, LLMError
+from llm.llm import LLMClient, LLMError, get_llm_client
 from utils.logger import get_logger
 
 logger = get_logger(__name__)
@@ -58,6 +58,8 @@ class SQLAgentResult:
     sql_query: str
     result_df: pd.DataFrame
     row_count: int
+    corrected_from: str | None = None  # first (failed) query, if self-correction was used
+    correction_error: str | None = None  # the database error that triggered the correction
 
 
 class SQLAgent:
@@ -74,16 +76,16 @@ class SQLAgent:
     ) -> None:
         """
         Args:
-            db_manager: DuckDBManager instance. A new one is created if
-                not provided.
+            db_manager: DuckDBManager instance. A new read-only one is
+                created if not provided.
             semantic_layer: Preloaded SemanticLayer. Loaded from the YAML
                 glossary if not provided.
-            llm_client: LLMClient instance. A new one is created if not
-                provided (requires GEMINI_API_KEY to be set).
+            llm_client: LLMClient instance. Defaults to the shared
+                process-wide client (requires GROQ_API_KEY to be set).
         """
-        self.db_manager = db_manager or DuckDBManager()
-        self.semantic_layer = semantic_layer or load_semantic_layer()
-        self.llm_client = llm_client or LLMClient()
+        self.db_manager = db_manager if db_manager is not None else DuckDBManager(read_only=True)
+        self.semantic_layer = semantic_layer if semantic_layer is not None else load_semantic_layer()
+        self.llm_client = llm_client if llm_client is not None else get_llm_client()
         logger.info("SQLAgent initialized for table '%s'", self.semantic_layer.table_name)
 
     def answer(self, question: str) -> SQLAgentResult:
@@ -108,10 +110,27 @@ class SQLAgent:
 
         try:
             result_df = self.db_manager.execute_query(sql_query)
-        except DuckDBQueryError as exc:
-            raise SQLAgentError(
-                f"Generated SQL failed to execute: {exc}\nSQL: {sql_query}"
-            ) from exc
+        except DuckDBQueryError as first_error:
+            # Self-correction: one retry that shows the model its failed
+            # query and the database error (e.g. a misspelled column or a
+            # DuckDB-specific function), which fixes most generation slips.
+            logger.warning("SQL failed (%s); asking the LLM to correct it once.", first_error)
+            corrected = self._generate_sql(question, failed_sql=sql_query, error=str(first_error))
+            try:
+                result_df = self.db_manager.execute_query(corrected)
+            except DuckDBQueryError as exc:
+                raise SQLAgentError(
+                    f"Generated SQL failed to execute, also after one correction attempt: {exc}\n"
+                    f"SQL: {corrected}"
+                ) from exc
+            return SQLAgentResult(
+                question=question,
+                sql_query=corrected,
+                result_df=result_df,
+                row_count=len(result_df),
+                corrected_from=sql_query,
+                correction_error=str(first_error),
+            )
 
         return SQLAgentResult(
             question=question,
@@ -120,7 +139,7 @@ class SQLAgent:
             row_count=len(result_df),
         )
 
-    def _generate_sql(self, question: str) -> str:
+    def _generate_sql(self, question: str, failed_sql: str | None = None, error: str | None = None) -> str:
         """
         Build the NL -> SQL prompt (schema + question) and call the LLM.
 
@@ -135,9 +154,17 @@ class SQLAgent:
                 something that isn't a usable read-only SQL statement.
         """
         schema_context = self.semantic_layer.as_prompt_context()
+        correction = (
+            f"A previous attempt produced this query:\n{failed_sql}\n"
+            f"It failed with this DuckDB error:\n{error}\n"
+            "Write a corrected query.\n\n"
+            if failed_sql
+            else ""
+        )
         prompt = (
             f"{schema_context}\n\n"
             f"Question: {question}\n\n"
+            f"{correction}"
             "SQL query:"
         )
 
@@ -169,15 +196,21 @@ class SQLAgent:
         cleaned = _SQL_CODE_FENCE_RE.sub("", raw_response).strip()
         # If the LLM returned multiple statements, keep only the first —
         # execute_query() is single-statement and read-only by design.
-        if ";" in cleaned:
-            cleaned = cleaned.split(";")[0].strip()
+        # Semicolons inside string literals (e.g. WHERE name = 'a;b') are
+        # not statement separators.
+        in_quote = False
+        for i, char in enumerate(cleaned):
+            if char == "'":
+                in_quote = not in_quote
+            elif char == ";" and not in_quote:
+                return cleaned[:i].strip()
         return cleaned
 
 
 if __name__ == "__main__":
     # Manual smoke test: python -m agents.sql_agent
     # Requires the DuckDB table to already be ingested (module 1, step 1)
-    # and GEMINI_API_KEY set in .env.
+    # and GROQ_API_KEY set in .env.
     agent = SQLAgent()
     test_question = "What are the total sales by region, highest first?"
     result = agent.answer(test_question)

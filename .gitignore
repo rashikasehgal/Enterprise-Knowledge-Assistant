@@ -31,6 +31,17 @@ Thumbs.db
 # Notebook checkpoints
 .ipynb_checkpoints/
 
-# Large generated files (if any)
+# Generated document index — rebuild with: python -m ingestion.build_vector_store
 *.faiss
 *.index
+data/vector_store/faiss_index.bin
+data/vector_store/chunk_metadata.json
+
+# Archives (local backups may contain secrets such as an old .env)
+*.zip
+
+# Streamlit local config/secrets
+.streamlit/secrets.toml
+
+# Evaluation baseline index (rebuild: python -m ingestion.build_vector_store --legacy)
+evaluation/baseline_index/

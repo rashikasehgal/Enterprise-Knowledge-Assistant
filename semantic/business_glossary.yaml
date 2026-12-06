@@ -17,7 +17,9 @@ table:
   description: >
     One row per order line item from the Sample Superstore dataset.
     Contains order, customer, product, geography, and financial
-    (sales/profit) details for each item sold.
+    (sales/profit) details for each item sold. Order dates cover
+    2014-01-03 to 2017-12-30 (calendar years 2014-2017); questions about
+    other years have no matching rows.
 
 columns:
   row_id:
@@ -148,6 +150,11 @@ metrics:
   units_sold:
     description: Total number of units sold across matching rows.
     sql_expression: SUM(quantity)
+
+  order_year:
+    description: Calendar year of the order, for per-year breakdowns or
+      year filters (e.g. WHERE YEAR(order_date) = 2017).
+    sql_expression: YEAR(order_date)
 
 # ---------------------------------------------------------------------------
 # Business terminology: maps how people phrase things in questions to the

@@ -1,0 +1,225 @@
+# Retrieval gold set for the Microsoft 10-K corpus (FY2022–FY2024).
+#
+# Every answer string below was verified against the PDF text (page numbers
+# noted for reference) — nothing here is from memory.
+#
+# Relevance is judged by TEXT, not by chunk id or page range, so baseline and
+# improved chunking strategies are scored identically: a retrieved chunk is
+# relevant to an evidence group if its whitespace-normalized text contains any
+# of the group's `patterns` (and, if `docs` is given, it comes from one of
+# those fiscal-year reports). Multi-year questions have one group per year.
+#
+# Fields:
+#   id, question
+#   category: single | multi_year | implicit_year | paraphrase | failure_case
+#   fiscal_years: years a perfect year extractor would find (documentation only)
+#   evidence: list of {patterns: [...], docs: [years]?, note}
+
+questions:
+  # ---------------------------------------------------------------- single-year facts
+  - id: rd_fy2024
+    category: failure_case   # dense-only baseline + LLM answered "not in sources" during live testing
+    question: How much did Microsoft spend on research and development in fiscal year 2024?
+    fiscal_years: [2024]
+    evidence:
+      - patterns: ["Research and development $ 29,510"]
+        note: "FY2024 10-K p34 (MD&A) — $29,510M"
+
+  - id: rd_fy2022
+    category: single
+    question: What were Microsoft's research and development expenses in fiscal year 2022?
+    fiscal_years: [2022]
+    evidence:
+      - patterns: ["Research and development $ 24,512", "24,512"]
+        note: "FY2022 10-K p38/p49"
+
+  - id: revenue_fy2024
+    category: single
+    question: What was Microsoft's total revenue in fiscal year 2024?
+    fiscal_years: [2024]
+    evidence:
+      - patterns: ["245,122"]
+        note: "FY2024 10-K p31/p44"
+
+  - id: revenue_fy2022
+    category: single
+    question: What was Microsoft's total revenue in fiscal year 2022?
+    fiscal_years: [2022]
+    evidence:
+      - patterns: ["198,270"]
+        note: "FY2022 10-K p35"
+
+  - id: net_income_fy2023
+    category: single
+    question: What was Microsoft's net income for fiscal year 2023?
+    fiscal_years: [2023]
+    evidence:
+      - patterns: ["72,361"]
+        note: "FY2023 10-K p31"
+
+  - id: operating_income_fy2024
+    category: single
+    question: What was Microsoft's operating income in fiscal year 2024?
+    fiscal_years: [2024]
+    evidence:
+      - patterns: ["109,433"]
+        note: "FY2024 10-K p31"
+
+  - id: employees_fy2024
+    category: single
+    question: How many full-time employees did Microsoft have as of June 30, 2024?
+    fiscal_years: [2024]
+    evidence:
+      - patterns: ["228,000"]
+        note: "FY2024 10-K p15"
+
+  - id: ms_cloud_fy2024
+    category: single
+    question: What was Microsoft Cloud revenue in fiscal year 2024?
+    fiscal_years: [2024]
+    evidence:
+      - patterns: ["137.4 billion"]
+        note: "FY2024 10-K p27"
+
+  - id: activision
+    category: single
+    question: When did Microsoft complete the acquisition of Activision Blizzard and what was the purchase price?
+    fiscal_years: []
+    evidence:
+      - patterns: ["75.4 billion"]
+        note: "FY2024 10-K p27 — October 13, 2023, $75.4B"
+
+  - id: nuance
+    category: single
+    question: What was the total purchase price of Microsoft's acquisition of Nuance Communications?
+    fiscal_years: []
+    evidence:
+      - patterns: ["18.8 billion"]
+        note: "FY2022 10-K p32 (also FY2023/FY2024 notes)"
+
+  - id: azure_fy2023
+    category: single
+    question: How much did Azure and other cloud services revenue grow in fiscal year 2023?
+    fiscal_years: [2023]
+    evidence:
+      - patterns: ["Azure and other cloud services revenue grew 29%"]
+        note: "FY2023 10-K p33"
+
+  - id: dividend_fy2023
+    category: single
+    question: What quarterly dividend per share did Microsoft's board declare in fiscal year 2023?
+    fiscal_years: [2023]
+    evidence:
+      - patterns: ["$0.68 per share"]
+        note: "FY2023 10-K p39"
+
+  - id: linkedin_fy2022
+    category: single
+    question: By what percentage did LinkedIn revenue increase in fiscal year 2022?
+    fiscal_years: [2022]
+    evidence:
+      - patterns: ["LinkedIn revenue increased 34%"]
+        note: "FY2022 10-K p32"
+
+  - id: intelligent_cloud_fy2022
+    category: single
+    question: What was the revenue of the Intelligent Cloud segment in fiscal year 2022?
+    fiscal_years: [2022]
+    evidence:
+      - patterns: ["Intelligent Cloud 75,251", "75,251"]
+        note: "FY2022 10-K p36"
+
+  - id: m365_consumer_fy2024
+    category: single
+    question: How many Microsoft 365 Consumer subscribers did Microsoft have in fiscal year 2024?
+    fiscal_years: [2024]
+    evidence:
+      - patterns: ["82.5 million"]
+        note: "FY2024 10-K p27"
+
+  # ---------------------------------------------------------------- paraphrases (no exact keywords)
+  - id: headcount_paraphrase
+    category: paraphrase
+    question: How big was Microsoft's workforce at the end of fiscal 2022?
+    fiscal_years: [2022]
+    evidence:
+      - patterns: ["221,000"]
+        note: "FY2022 10-K p19"
+
+  - id: rd_paraphrase
+    category: paraphrase
+    question: How much money did Microsoft invest in product R&D during fiscal 2024?
+    fiscal_years: [2024]
+    evidence:
+      - patterns: ["Research and development $ 29,510", "29,510"]
+        note: "FY2024 10-K p34/p44"
+
+  - id: profit_paraphrase
+    category: paraphrase
+    question: How much profit did Microsoft make in fiscal 2024?
+    fiscal_years: [2024]
+    evidence:
+      - patterns: ["88,136"]
+        note: "FY2024 10-K net income"
+
+  # ---------------------------------------------------------------- implicit year
+  - id: latest_net_income
+    category: implicit_year
+    question: What was Microsoft's net income in the most recent fiscal year covered by the reports?
+    fiscal_years: [2024]
+    evidence:
+      - patterns: ["88,136"]
+        note: "FY2024 is the latest report"
+
+  # ---------------------------------------------------------------- multi-year / multi-document
+  - id: revenue_trend
+    category: multi_year
+    question: How did Microsoft's total revenue change from fiscal year 2022 to fiscal year 2024?
+    fiscal_years: [2022, 2024]
+    evidence:
+      - patterns: ["198,270"]
+        note: "FY2022 revenue"
+      - patterns: ["245,122"]
+        note: "FY2024 revenue"
+
+  - id: rd_three_years
+    category: multi_year
+    question: Compare Microsoft's research and development spending in fiscal years 2022, 2023 and 2024.
+    fiscal_years: [2022, 2023, 2024]
+    evidence:
+      - patterns: ["24,512"]
+      - patterns: ["27,195"]
+      - patterns: ["29,510"]
+
+  - id: headcount_trend
+    category: multi_year
+    question: How did Microsoft's number of full-time employees change between fiscal 2022 and fiscal 2024?
+    fiscal_years: [2022, 2024]
+    evidence:
+      - patterns: ["221,000"]
+      - patterns: ["228,000"]
+
+  - id: azure_trend
+    category: multi_year
+    question: How did the growth rate of Azure and other cloud services revenue change across fiscal years 2022, 2023 and 2024?
+    fiscal_years: [2022, 2023, 2024]
+    evidence:
+      - patterns: ["Azure and other cloud services revenue grew 45%"]
+      - patterns: ["Azure and other cloud services revenue grew 29%"]
+      - patterns: ["Azure and other cloud services revenue grew 30%"]
+
+  - id: ms_cloud_trend
+    category: multi_year
+    question: Compare Microsoft Cloud revenue in fiscal year 2022 with fiscal year 2024.
+    fiscal_years: [2022, 2024]
+    evidence:
+      - patterns: ["91.2 billion"]
+      - patterns: ["137.4 billion"]
+
+  - id: linkedin_trend
+    category: multi_year
+    question: How did LinkedIn revenue growth compare between fiscal year 2022 and fiscal year 2023?
+    fiscal_years: [2022, 2023]
+    evidence:
+      - patterns: ["LinkedIn revenue increased 34%"]
+      - patterns: ["LinkedIn revenue increased 10%"]

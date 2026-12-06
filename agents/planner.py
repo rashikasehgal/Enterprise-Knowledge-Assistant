@@ -19,7 +19,7 @@ module's only job is classify + resolve, per the scoped architecture.
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal
 
 from llm.llm import LLMError, generate
@@ -28,8 +28,12 @@ from utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-RouteType = Literal["sql", "rag", "hybrid"]
-_VALID_ROUTES = {"sql", "rag", "hybrid"}
+RouteType = Literal["sql", "rag", "hybrid", "out_of_scope"]
+_VALID_ROUTES = {"sql", "rag", "hybrid", "out_of_scope"}
+
+# Fiscal years for which annual reports are indexed. Kept in sync with the
+# document corpus (data/documents/NASDAQ_MSFT_<year>.pdf).
+AVAILABLE_FISCAL_YEARS = (2022, 2023, 2024)
 
 _SYSTEM_INSTRUCTION = """\
 You are a routing classifier for an enterprise knowledge assistant. The \
@@ -37,10 +41,12 @@ assistant has access to two data sources:
 
 1. STRUCTURED (SQL): A retail sales database (Superstore) with orders, \
 customers, products, categories, sales, profit, region, and state — \
-covering the company's own retail sales performance.
+covering the company's own ("our") retail sales performance, with order \
+dates from January 2014 to December 2017.
 2. DOCUMENTS (RAG): Microsoft's annual reports (10-K filings) for fiscal \
-years 2022, 2023, and 2024 — covering Microsoft's revenue, net income, \
-business segments, risk factors, and strategy.
+years 2022, 2023, and 2024 (Microsoft's fiscal year ends June 30) — \
+covering Microsoft's revenue, net income, expenses, business segments, \
+employees, acquisitions, risk factors, and strategy.
 
 Given a user question and (optionally) recent conversation history, do \
 two things:
@@ -55,6 +61,9 @@ copy it unchanged.
    - "rag": answerable purely from Microsoft's annual reports.
    - "hybrid": requires combining both sources (e.g. comparing "our" \
 sales figures to Microsoft's figures).
+   - "out_of_scope": neither source can answer it (general knowledge, \
+other companies, current events, greetings/small talk, requests for \
+opinions or advice). Do not force such questions into another route.
 3. DECOMPOSE (hybrid only): If route is "hybrid", split the resolved \
 question into two independent, self-contained sub-questions:
    - "sql_subquestion": the part answerable purely from the Superstore \
@@ -66,14 +75,21 @@ of "our"/internal sales data.
    Each sub-question must be answerable in complete isolation by a \
 system that only has access to its one data source — do not reference \
 the other source or the comparison itself inside either sub-question. \
-For "sql"/"rag" routes, omit sql_subquestion/rag_subquestion entirely.
+For other routes, omit sql_subquestion/rag_subquestion entirely.
+4. FISCAL YEARS (rag/hybrid only): list the Microsoft fiscal years the \
+question is about, as integers from [2022, 2023, 2024]. "Latest"/"most \
+recent"/"current" means 2024. A range like "2022 to 2024" means every year \
+in it. Use [] if no specific year is implied (e.g. general strategy or \
+risk questions).
 
 Respond with ONLY a JSON object, no markdown fences, no explanation \
-outside the JSON. For "sql"/"rag" routes use this shape:
-{"resolved_question": "...", "route": "sql" | "rag", "reasoning": "..."}
+outside the JSON. For "sql"/"out_of_scope" routes use this shape:
+{"resolved_question": "...", "route": "sql" | "out_of_scope", "reasoning": "..."}
+For "rag" routes add the fiscal years:
+{"resolved_question": "...", "route": "rag", "reasoning": "...", "fiscal_years": [...]}
 For "hybrid" routes, also include the two sub-questions:
 {"resolved_question": "...", "route": "hybrid", "reasoning": "...", \
-"sql_subquestion": "...", "rag_subquestion": "..."}
+"sql_subquestion": "...", "rag_subquestion": "...", "fiscal_years": [...]}
 
 The "reasoning" field should be one short sentence.
 """
@@ -90,7 +106,15 @@ Question: "What did Microsoft say about their AI strategy in the latest report?"
 Conversation history: (none)
 Output: {"resolved_question": "What did Microsoft say about their AI \
 strategy in the latest report?", "route": "rag", "reasoning": "Requires \
-Microsoft's annual report content."}
+Microsoft's annual report content.", "fiscal_years": [2024]}
+
+Example 2b (multi-year):
+Question: "How did Microsoft's R&D spending change from fiscal 2022 to 2024?"
+Conversation history: (none)
+Output: {"resolved_question": "How did Microsoft's research and development \
+spending change from fiscal year 2022 to fiscal year 2024?", "route": "rag", \
+"reasoning": "Multi-year question about Microsoft's reports.", \
+"fiscal_years": [2022, 2023, 2024]}
 
 Example 3 (hybrid — note the decomposition):
 Question: "How does our profit margin compare to Microsoft's?"
@@ -99,7 +123,7 @@ Output: {"resolved_question": "How does our profit margin compare to \
 Microsoft's profit margin?", "route": "hybrid", "reasoning": "Needs our \
 SQL profit margin and Microsoft's reported margin.", "sql_subquestion": \
 "What is our profit margin?", "rag_subquestion": "What is Microsoft's \
-profit margin?"}
+profit margin?", "fiscal_years": []}
 
 Example 3b (hybrid — another decomposition example):
 Question: "How does our total sales compare to Microsoft's total revenue?"
@@ -108,7 +132,7 @@ Output: {"resolved_question": "How does our total sales compare to \
 Microsoft's total revenue?", "route": "hybrid", "reasoning": "Needs our \
 SQL total sales and Microsoft's reported total revenue.", \
 "sql_subquestion": "What is our total sales?", "rag_subquestion": \
-"What is Microsoft's total revenue?"}
+"What is Microsoft's total revenue?", "fiscal_years": []}
 
 Example 4 (follow-up resolution):
 Question: "What about in the East region?"
@@ -117,6 +141,13 @@ Conversation history:
 Output: {"resolved_question": "What was total sales in the East \
 region?", "route": "sql", "reasoning": "Follow-up to a prior SQL \
 question, same data source."}
+
+Example 5 (out of scope):
+Question: "What is Apple's revenue this year?"
+Conversation history: (none)
+Output: {"resolved_question": "What is Apple's revenue this year?", \
+"route": "out_of_scope", "reasoning": "Neither our sales data nor \
+Microsoft's reports cover Apple."}
 """
 
 
@@ -132,7 +163,7 @@ class PlannerResult:
         original_question: The question exactly as the user typed it.
         resolved_question: Self-contained version of the question, with
             any conversational references resolved.
-        route: One of "sql", "rag", "hybrid".
+        route: One of "sql", "rag", "hybrid", "out_of_scope".
         reasoning: Short LLM-provided rationale, useful for debugging.
         sql_subquestion: For "hybrid" routes, the SQL-answerable portion
             of the question, decomposed into a standalone question with
@@ -142,6 +173,10 @@ class PlannerResult:
         rag_subquestion: For "hybrid" routes, the RAG-answerable portion
             of the question, decomposed the same way. None for
             "sql"/"rag" routes.
+        fiscal_years: For "rag"/"hybrid" routes, the Microsoft fiscal
+            years the question is about (validated against
+            AVAILABLE_FISCAL_YEARS). Empty = not year-specific; the
+            retriever then also checks the question text itself.
     """
 
     original_question: str
@@ -150,6 +185,7 @@ class PlannerResult:
     reasoning: str
     sql_subquestion: str | None = None
     rag_subquestion: str | None = None
+    fiscal_years: list[int] = field(default_factory=list)
 
 
 class Planner:
@@ -162,18 +198,22 @@ class Planner:
     """
 
     def __init__(self, conversation_memory: ConversationMemory | None = None) -> None:
-        self.conversation_memory = conversation_memory or ConversationMemory()
+        self.conversation_memory = conversation_memory if conversation_memory is not None else ConversationMemory()
 
-    def classify(self, question: str) -> PlannerResult:
+    def classify(self, question: str, record_turn: bool = True) -> PlannerResult:
         """Resolve references and classify a question's route.
 
         Args:
             question: The user's raw question.
+            record_turn: If True (the default, for backward compatibility),
+                the turn is recorded into `self.conversation_memory`
+                immediately. `pipeline.AssistantPipeline` passes False and
+                calls `record_turn()` only after the question was answered
+                successfully, so failed questions don't pollute the
+                follow-up context.
 
         Returns:
-            A `PlannerResult`. The turn is automatically recorded into
-            `self.conversation_memory` so subsequent calls can resolve
-            follow-ups against it.
+            A `PlannerResult`.
 
         Raises:
             PlannerError: If the LLM response can't be parsed into a
@@ -195,18 +235,26 @@ class Planner:
         )
 
         try:
-            raw_response = generate(prompt, system_instruction=_SYSTEM_INSTRUCTION)
+            # JSON mode guarantees syntactically valid JSON from the
+            # provider; _parse_response still validates the fields.
+            raw_response = generate(
+                prompt, system_instruction=_SYSTEM_INSTRUCTION, json_mode=True
+            )
         except LLMError as exc:
             raise PlannerError(f"LLM call failed during planning: {exc}") from exc
 
         parsed = self._parse_response(raw_response, question)
-
-        self.conversation_memory.add_turn(
-            original_question=question,
-            resolved_question=parsed.resolved_question,
-            route=parsed.route,
-        )
+        if record_turn:
+            self.record_turn(parsed)
         return parsed
+
+    def record_turn(self, planner_result: PlannerResult) -> None:
+        """Add a classified question to the conversation memory."""
+        self.conversation_memory.add_turn(
+            original_question=planner_result.original_question,
+            resolved_question=planner_result.resolved_question,
+            route=planner_result.route,
+        )
 
     @staticmethod
     def _parse_response(raw_response: str, original_question: str) -> PlannerResult:
@@ -275,6 +323,13 @@ class Planner:
             sql_subquestion = str(sql_subquestion).strip()
             rag_subquestion = str(rag_subquestion).strip()
 
+        fiscal_years: list[int] = []
+        raw_years = data.get("fiscal_years") if route in ("rag", "hybrid") else None
+        if isinstance(raw_years, list):
+            fiscal_years = sorted(
+                {int(y) for y in raw_years if str(y).strip().isdigit() and int(y) in AVAILABLE_FISCAL_YEARS}
+            )
+
         return PlannerResult(
             original_question=original_question,
             resolved_question=resolved_question,
@@ -282,12 +337,13 @@ class Planner:
             reasoning=str(data.get("reasoning", "")).strip(),
             sql_subquestion=sql_subquestion,
             rag_subquestion=rag_subquestion,
+            fiscal_years=fiscal_years,
         )
 
 
 if __name__ == "__main__":
     # Manual smoke test: python -m agents.planner
-    # Requires a real Gemini API key configured, per llm/llm.py.
+    # Requires a GROQ_API_KEY configured, per llm/llm.py.
     planner = Planner()
 
     q1 = "What was total sales in the West region?"

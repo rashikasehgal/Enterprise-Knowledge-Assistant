@@ -7,6 +7,7 @@ resolved question to the appropriate agent(s):
     "sql"    -> SQLAgent only
     "rag"    -> RAGAgent only
     "hybrid" -> both, independently
+    "out_of_scope" -> nothing (the Validator answers with a scope notice)
 
 There is no branching on *which* RAG strategy to use — RAGAgent already
 handles all document retrieval in this scoped version (including the
@@ -22,7 +23,9 @@ merging is the Validator's job (not yet built).
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
+from typing import Callable
 
 from agents.planner import PlannerResult, RouteType
 from agents.rag_agent import RAGAgent, RAGAgentError, RAGAgentResult
@@ -69,6 +72,8 @@ class RetrievalRouterResult:
             the Planner's `rag_subquestion` for hybrid routes, or
             `resolved_question` for a plain "rag" route. None if
             RAGAgent wasn't dispatched.
+        sql_seconds: Wall-clock time spent in SQLAgent, if dispatched.
+        rag_seconds: Wall-clock time spent in RAGAgent, if dispatched.
     """
 
     route: RouteType
@@ -79,6 +84,8 @@ class RetrievalRouterResult:
     rag_error: str | None
     sql_question_used: str | None = None
     rag_question_used: str | None = None
+    sql_seconds: float | None = None
+    rag_seconds: float | None = None
 
 
 class RetrievalRouter:
@@ -96,15 +103,22 @@ class RetrievalRouter:
         sql_agent: SQLAgent | None = None,
         rag_agent: RAGAgent | None = None,
     ) -> None:
-        self.sql_agent = sql_agent or SQLAgent()
-        self.rag_agent = rag_agent or RAGAgent()
+        self.sql_agent = sql_agent if sql_agent is not None else SQLAgent()
+        self.rag_agent = rag_agent if rag_agent is not None else RAGAgent()
 
-    def route(self, planner_result: PlannerResult) -> RetrievalRouterResult:
+    def route(
+        self,
+        planner_result: PlannerResult,
+        on_step: Callable[[str], None] | None = None,
+    ) -> RetrievalRouterResult:
         """Dispatch a Planner-classified question to the right agent(s).
 
         Args:
             planner_result: Output of `Planner.classify()` — provides
                 the resolved question and the route to dispatch on.
+            on_step: Optional progress callback, called with a short
+                human-readable label before each agent runs (used by the
+                Streamlit UI's live status display).
 
         Returns:
             A `RetrievalRouterResult` with whichever of sql_result/
@@ -119,7 +133,7 @@ class RetrievalRouter:
         route = planner_result.route
         resolved_question = planner_result.resolved_question
 
-        if route not in ("sql", "rag", "hybrid"):
+        if route not in ("sql", "rag", "hybrid", "out_of_scope"):
             raise RetrievalRouterError(f"Unrecognized route: {route!r}")
 
         # For hybrid questions, each agent gets its own decomposed
@@ -143,20 +157,32 @@ class RetrievalRouter:
         rag_result: RAGAgentResult | None = None
         sql_error: str | None = None
         rag_error: str | None = None
+        sql_seconds: float | None = None
+        rag_seconds: float | None = None
 
         if route in ("sql", "hybrid"):
+            if on_step:
+                on_step("Generating and running SQL on the sales database...")
+            started = time.perf_counter()
             try:
                 sql_result = self.sql_agent.answer(sql_question)
             except SQLAgentError as exc:
                 logger.warning("SQLAgent failed for %r: %s", sql_question, exc)
                 sql_error = str(exc)
+            sql_seconds = time.perf_counter() - started
 
         if route in ("rag", "hybrid"):
+            if on_step:
+                on_step("Searching the annual reports (BM25 + dense, year-aware)...")
+            started = time.perf_counter()
             try:
-                rag_result = self.rag_agent.answer(rag_question)
+                rag_result = self.rag_agent.answer(
+                    rag_question, fiscal_years=planner_result.fiscal_years or None
+                )
             except RAGAgentError as exc:
                 logger.warning("RAGAgent failed for %r: %s", rag_question, exc)
                 rag_error = str(exc)
+            rag_seconds = time.perf_counter() - started
 
         return RetrievalRouterResult(
             route=route,
@@ -167,12 +193,14 @@ class RetrievalRouter:
             rag_error=rag_error,
             sql_question_used=sql_question if route in ("sql", "hybrid") else None,
             rag_question_used=rag_question if route in ("rag", "hybrid") else None,
+            sql_seconds=sql_seconds,
+            rag_seconds=rag_seconds,
         )
 
 
 if __name__ == "__main__":
     # Manual smoke test: python -m agents.retrieval_router
-    # Requires a real Gemini API key, a built DuckDB table, and a
+    # Requires a GROQ_API_KEY, a built DuckDB table, and a
     # persisted FAISS index (i.e. everything built so far, wired end to
     # end for the first time).
     from agents.planner import Planner
